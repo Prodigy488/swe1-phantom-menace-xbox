@@ -8,14 +8,13 @@ A loader that runs the Windows version of *The Phantom Menace* natively on an or
 
 Experimental.
 
-- Plays on real hardware, including saving. Finishing the whole game has not been tested.
+- Tested on real 64 MB and 128 MB consoles, including saving. Finishing the whole game has not been tested.
 - Runs in xbased and xemu.
-- A 128 MB console has not been tested.
 
 ## What you need
 
 - A modded original Xbox, or an emulator.
-- Your own PC copy. Tested with a `GAMEDATA\BIN\WMAIN.EXE` of 829,952 bytes, MD5 `7c5af8428c19b17cca09ae3a49bd10ef`. Other versions are likely to fail, because the loader relies on fixed addresses.
+- Your own PC copy. **Use the game files from the original PC release. The GOG version is not supported.** Tested with a `GAMEDATA\BIN\WMAIN.EXE` of 829,952 bytes, MD5 `7c5af8428c19b17cca09ae3a49bd10ef`. Other versions are likely to fail, because the loader relies on fixed addresses.
 
 ## Setup
 
