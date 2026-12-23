@@ -1,0 +1,405 @@
+diff --git a/lib/pbkit/pbkit.c b/lib/pbkit/pbkit.c
+index 5ee37b9..a6108ab 100644
+--- a/lib/pbkit/pbkit.c
++++ b/lib/pbkit/pbkit.c
+@@ -63,7 +63,11 @@ static unsigned int pb_DepthFmt = NV097_SET_SURFACE_FORMAT_ZETA_Z24S8;
+ 
+ static  int         pb_running=0;
+ 
+-static  DWORD           pb_vbl_counter=0;
++static  volatile DWORD pb_vbl_counter=0;
++static volatile DWORD irqCount, dpcIn, dpcOut, notified, retired;
++static volatile DWORD gpuErr[8], gpuErrCount, pushErr[3], pushErrCount;
++static volatile DWORD stuckCount, stuckWhere;
++#define PB_BOUNDED_WAIT(cond, id) do { unsigned spin_ = 0; while (cond) if (++spin_ > 1000000u) { ++stuckCount; stuckWhere = (id); break; } } while (0)
+ 
+ #ifdef DBG
+ static int          pb_trace_mode=1;
+@@ -216,6 +220,7 @@ static NTAPI VOID pb_shutdown_notification_routine (PHAL_SHUTDOWN_REGISTRATION S
+ 
+ 
+ //private functions
++DWORD pb_retired_count(void) { return retired; }
+ static void pb_vbl_handler(void)
+ {
+     BYTE        old_color_addr; //important index to preserve if we are called from Dpc or Isr
+@@ -239,7 +244,7 @@ static void pb_vbl_handler(void)
+         //updates scanout. Only retire a frame the ISR actually selected.
+         if ((VIDEOREG(PCRTC_START)&0x03FFFFFF)==next_frame)
+         {
+-            pb_BackBufferbReady[next]=0;
++            pb_BackBufferbReady[next]=0; ++retired;
+ 
+             VIDEOREG(NV_PGRAPH_INCREMENT)|=NV_PGRAPH_INCREMENT_READ_3D_TRIGGER;
+ 
+@@ -247,12 +252,20 @@ static void pb_vbl_handler(void)
+             next=(next+1)%3;
+             pb_BackBufferNxtVBL=next;
+         }
++        else if (!pb_debug_screen_active && VIDEOREG(NV_PRAMDAC_NVPLL_COEFF))
++        {
++            // VBL may have arrived while the ISR had masked INTA.
++            // Select now, but never retire until a later VBL confirms START.
++            VIDEOREG(PCRTC_START)=next_frame;
++        }
+     }
+ 
+-    do
++    for (unsigned spin = 0; ; )
+     {
+         VIDEOREG(PCRTC_INTR)=PCRTC_INTR_VBLANK_RESET;
+-    }while(VIDEOREG(NV_PMC_INTR_0)&NV_PMC_INTR_0_PCRTC_PENDING);
++        if (!(VIDEOREG(NV_PMC_INTR_0)&NV_PMC_INTR_0_PCRTC_PENDING)) break;
++        if (++spin > 100000u) { ++stuckCount; stuckWhere = 1; break; }
++    }
+ 
+     NtPulseEvent(pb_VBlankEvent, NULL);
+ 
+@@ -273,7 +286,7 @@ static void pb_cache_flush(void)
+     //assembler instruction "sfence" : waits end of previous instructions
+ 
+     VIDEOREG(NV_PFB_WC_CACHE)|=NV_PFB_WC_CACHE_FLUSH_TRIGGER;
+-    while(VIDEOREG(NV_PFB_WC_CACHE)&NV_PFB_WC_CACHE_FLUSH_IN_PROGRESS) {};
++    PB_BOUNDED_WAIT(VIDEOREG(NV_PFB_WC_CACHE)&NV_PFB_WC_CACHE_FLUSH_IN_PROGRESS, 2);
+ }
+ 
+ 
+@@ -309,7 +322,7 @@ static void pb_subprog(DWORD subprogID, DWORD paramA, DWORD paramB)
+         case PB_FINISHED: //warns that all drawing has been finished for the frame
+             next=pb_BackBufferNxt;
+             pb_BackBufferIndex[next]=paramA;
+-            pb_BackBufferbReady[next]=1;
++            pb_BackBufferbReady[next]=1; ++notified;
+             next=(next+1)%3;
+             pb_BackBufferNxt=next;
+             break;
+@@ -355,7 +368,7 @@ static DWORD pb_gr_handler(void)
+     {
+         VIDEOREG(NV_PGRAPH_INTR)=NV_PGRAPH_INTR_CONTEXT_SWITCH_RESET;
+ 
+-        while(VIDEOREG(NV_PGRAPH_STATUS));
++        PB_BOUNDED_WAIT(VIDEOREG(NV_PGRAPH_STATUS), 3);
+ 
+         pb_load_gr_ctx(trapped_ctx_id);
+     }
+@@ -391,7 +404,7 @@ static DWORD pb_gr_handler(void)
+         {
+             if (status&NV_PGRAPH_INTR_MISSING_HW_PENDING)
+             {
+-                while(VIDEOREG(NV_PGRAPH_STATUS)) {};
++                PB_BOUNDED_WAIT(VIDEOREG(NV_PGRAPH_STATUS), 4);
+             }
+ 
+             if (nsource)
+@@ -413,64 +426,16 @@ static DWORD pb_gr_handler(void)
+                         }
+                         else
+                         {
+-                            pb_show_debug_screen();
+-
+-                            debugPrint("\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_DATA_ERROR_PENDING) debugPrint("GPU Error : invalid data error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_PROTECTION_ERROR_PENDING) debugPrint("GPU Error : protection error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_RANGE_EXCEPTION_PENDING) debugPrint("GPU Error : range exception error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_LIMIT_COLOR_PENDING)
++                            // This runs in the interrupt's deferred procedure: halting or sleeping here locks the whole
++                            // console. Note the error for the game to log, acknowledge it and let the GPU carry on
++                            // (what Linux's driver does for this chip).
++                            if (!gpuErrCount++)
+                             {
+-                                uint32_t limit_details = VIDEOREG(0x00400800);
+-                                debugPrint("GPU Error : color buffer limit error! 0x%X\n", limit_details);
++                                gpuErr[0]=nsource; gpuErr[1]=GrClass; gpuErr[2]=trapped_address; gpuErr[3]=DataLow;
++                                gpuErr[4]=VIDEOREG(NV_PGRAPH_TRAPPED_DATA_HIGH);
+                             }
+-                            if (nsource&NV_PGRAPH_NSOURCE_LIMIT_ZETA_PENDING)
+-                            {
+-                                uint32_t limit_details = VIDEOREG(0x00400800);
+-                                debugPrint("GPU Error : zeta buffer limit error! 0x%X\n", limit_details);
+-                            }
+-                            if (nsource&NV_PGRAPH_NSOURCE_DMA_R_PROTECTION_PENDING) debugPrint("GPU Error : dma read protection error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_DMA_W_PROTECTION_PENDING) debugPrint("GPU Error : dma write protection error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_FORMAT_EXCEPTION_PENDING) debugPrint("GPU Error : format exception error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_PATCH_EXCEPTION_PENDING) debugPrint("GPU Error : patch exception error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_STATE_INVALID_PENDING) debugPrint("GPU Error : object state invalid error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_DOUBLE_NOTIFY_PENDING) debugPrint("GPU Error : double notify error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_NOTIFY_IN_USE_PENDING) debugPrint("GPU Error : notify in use error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_METHOD_CNT_PENDING) debugPrint("GPU Error : method count error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_BFR_NOTIFICATION_PENDING) debugPrint("GPU Error : buffer notification error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_DMA_VTX_PROTECTION_PENDING) debugPrint("GPU Error : DMA vertex protection error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_IDX_INLINE_REUSE_PENDING) debugPrint("Graphics index inline reuse error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_INVALID_OPERATION_PENDING) debugPrint("GPU Error : invalid operation error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_FD_INVALID_OPERATION_PENDING) debugPrint("GPU Error : FD invalid operation error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_TEX_A_PROTECTION_PENDING) debugPrint("GPU Error : texture A protection error!\n");
+-                            if (nsource&NV_PGRAPH_NSOURCE_TEX_B_PROTECTION_PENDING) debugPrint("GPU Error : texture B protection error!\n");
+-
+-                            debugPrint( "Error binary flags : %08lx\n"
+-                                    "Channel ID : %d (0=3D)\n"
+-                                    "Channel class : %lx\n"
+-                                    "Push buffer inner register target : %04lx\n"
+-                                    "Push buffer data (lo) or instance : %08lx\n"
+-                                    "Push buffer data (hi) or instance : %08x\n"
+-                                    "Multi-purpose register A [0x1D8C] : %08x\n"
+-                                    "Multi-purpose register B [0x1D90] : %08x\n\n",
+-                                    nsource,
+-                                    trapped_ctx_id,
+-                                    GrClass,
+-                                    trapped_address,
+-                                    DataLow,
+-                                    VIDEOREG(NV_PGRAPH_TRAPPED_DATA_HIGH),
+-                                    VIDEOREG(NV_PGRAPH_PARAMETER_A),
+-                                    VIDEOREG(NV_PGRAPH_PARAMETER_B)     );
+-
+-                            if (pb_trace_mode==0) debugPrint("Report is accurate only if pb_trace_mode=1 (slower)\n");
+-
+-                            debugPrint("System halted\n");
+-
+-                            //calling XReboot() from here doesn't work well.
+-
+-                            while(1) {
+-                              Sleep(2000);
+-                            };
++                            gpuErr[5]=nsource; gpuErr[6]=trapped_address; gpuErr[7]=DataLow;
++                            VIDEOREG(NV_PGRAPH_INTR)=status;
+                         }
+                     }
+                 }
+@@ -478,7 +443,7 @@ static DWORD pb_gr_handler(void)
+ 
+             if (status&NV_PGRAPH_INTR_BUFFER_NOTIFY_PENDING)
+             {
+-                while (VIDEOREG(NV_PGRAPH_STATUS)) {};
++                PB_BOUNDED_WAIT(VIDEOREG(NV_PGRAPH_STATUS), 5);
+             }
+         }
+     }
+@@ -626,11 +591,8 @@ static DWORD pb_fifo_handler(void)
+ 
+     if (status&NV_PFIFO_INTR_0_DMA_PUSHER_PENDING)
+     {
+-        pb_show_debug_screen();
+-        debugPrint("Software Put=%08lx\n",(DWORD)pb_Put);
+-        debugPrint("Hardware Put=%08x\n",VIDEOREG(NV_PFIFO_CACHE1_DMA_PUT));
+-        debugPrint("Hardware Get=%08x\n",VIDEOREG(NV_PFIFO_CACHE1_DMA_GET));
+-        debugPrint("Dma push buffer engine encountered invalid data at these addresses.\n");
++        // not the debug screen: it takes over the display for good
++        ++pushErrCount; pushErr[0]=(DWORD)pb_Put; pushErr[1]=VIDEOREG(NV_PFIFO_CACHE1_DMA_PUT); pushErr[2]=VIDEOREG(NV_PFIFO_CACHE1_DMA_GET);
+ 
+         VIDEOREG(NV_PFIFO_INTR_0)=NV_PFIFO_INTR_0_DMA_PUSHER_RESET;
+         VIDEOREG(NV_PFIFO_CACHE1_DMA_STATE)=NV_PFIFO_CACHE1_DMA_STATE_METHOD_COUNT_0;
+@@ -644,14 +606,16 @@ static DWORD pb_fifo_handler(void)
+         VIDEOREG(NV_PFIFO_INTR_0)=NV_PFIFO_INTR_0_DMA_PT_RESET;
+     }
+ 
++    unsigned spins = 0;
+     if (VIDEOREG(NV_PFIFO_CACHE1_DMA_PUSH)&NV_PFIFO_CACHE1_DMA_PUSH_STATE_BUSY)
+     {
+         if ((VIDEOREG8(NV_PFIFO_CACHE1_STATUS)&NV_PFIFO_CACHE1_STATUS_LOW_MARK_EMPTY)==0)
+         do
+         {
++            if (++spins > 1000000u) { ++stuckCount; stuckWhere = 6; skip_waiting = 1; break; }
+             if (VIDEOREG(NV_PFIFO_INTR_0)==NV_PFIFO_INTR_0_NOT_PENDING)
+             {
+-                if (VIDEOREG(NV_PGRAPH_INTR)) pb_fifo_handler();
++                if (VIDEOREG(NV_PGRAPH_INTR)) pb_gr_handler();
+ 
+                 if (VIDEOREG(NV_PMC_INTR_0)&NV_PMC_INTR_0_PCRTC_PENDING) pb_vbl_handler();
+ 
+@@ -670,7 +634,7 @@ static DWORD pb_fifo_handler(void)
+         if (skip_waiting==0)
+         {
+             //wait
+-            while(VIDEOREG8(NV_PFIFO_CACHES)&NV_PFIFO_CACHES_DMA_SUSPEND_BUSY);
++            PB_BOUNDED_WAIT(VIDEOREG8(NV_PFIFO_CACHES)&NV_PFIFO_CACHES_DMA_SUSPEND_BUSY, 7);
+             VIDEOREG(NV_PFIFO_CACHE1_DMA_PUSH)&=NV_PFIFO_CACHE1_DMA_PUSH_STATUS_RUNNING;
+         }
+     }
+@@ -768,16 +732,24 @@ static void pb_set_fifo_channel(int channel)
+ 
+ static void __stdcall DPC(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2)
+ {
+-    //Deferred Procedure Call (delayed treatment, triggered by ISR)
++    ++dpcIn; //Deferred Procedure Call (delayed treatment, triggered by ISR)
+     //DPCs avoid crashes inside non reentrant user callbacks called by nested ISRs.
+     //CAUTION : if you use fpu in DPC you have to save & restore yourself fpu state!!!
+     //(fpu=floating point unit, i.e the coprocessor executing floating point opcodes)
+ 
+     DWORD           more;
+     DWORD           status;
++    unsigned        rounds=0;
+ 
+     do
+     {
++        if (++rounds > 2000)
++        {   // an interrupt source that will not clear: silence the graphics and FIFO interrupts so the console lives to log it
++            ++stuckCount; stuckWhere = 8;
++            VIDEOREG(NV_PGRAPH_INTR_EN)=0;
++            VIDEOREG(NV_PFIFO_INTR_EN_0)=0;
++            break;
++        }
+         more=0;
+         status=VIDEOREG(NV_PMC_INTR_0);
+ 
+@@ -797,6 +769,7 @@ static void __stdcall DPC(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument
+         if (    (VIDEOREG8(NV_PVIDEO_INTR)&NV_PVIDEO_INTR_BUFFER_0_PENDING)||
+             (status&NV_PMC_INTR_0_PVIDEO_PENDING)   ) VIDEOREG(NV_PVIDEO_INTR)=NV_PVIDEO_INTR_BUFFER_0_RESET;
+     }while(more);
++    ++dpcOut;
+ 
+     VIDEOREG(NV_PMC_INTR_EN_0)=NV_PMC_INTR_EN_0_INTA_HARDWARE;
+ 
+@@ -813,7 +786,7 @@ static BOOLEAN __stdcall ISR(PKINTERRUPT Interrupt, PVOID ServiceContext)
+     //really, not for us at all
+     if (VIDEOREG(NV_PMC_INTR_0)==NV_PMC_INTR_0_NOT_PENDING) return FALSE;
+ 
+-    //is it the VBlank event? (if so, proceed screen swapping immediately & in DPC)
++    ++irqCount; //is it the VBlank event? (if so, proceed screen swapping immediately & in DPC)
+     if (VIDEOREG(NV_PMC_INTR_0)&NV_PMC_INTR_0_PCRTC_PENDING)
+     {
+         //Need to show next back buffer to show up? (do it now, it's urgent)
+@@ -1639,8 +1612,13 @@ static void set_draw_buffer(DWORD buffer_addr)
+     pitch_depth_stencil=pb_DepthStencilPitch;
+ 
+     //DMA channel 9 is used by GPU in order to render pixels
+-    dma_addr=buffer_addr;
+-    dma_limit=height*pitch-1; //(last byte)
++    // A real GPU gets a window exactly the size of the surface, so a stray pixel cannot overwrite anything else.
++    // Only the host with no PLL (xbased) uses a window over all of memory with the surface as an offset.
++    const int realGpu = VIDEOREG(NV_PRAMDAC_NVPLL_COEFF) != 0;
++    const DWORD colorOff = realGpu ? 0 : buffer_addr;
++    const DWORD zetaOff = realGpu ? 0 : (pb_DSAddr&0x03FFFFFF);
++    dma_addr=realGpu ? buffer_addr : 0;
++    dma_limit=realGpu ? height*pitch-1 : MAXRAM;
+     dma_flags=DMA_CLASS_3D|0x0000B000;
+     dma_addr|=3;
+ 
+@@ -1655,6 +1633,7 @@ static void set_draw_buffer(DWORD buffer_addr)
+     p=pb_push2(p,NV20_TCL_PRIMITIVE_3D_PARAMETER_A,NV_PRAMIN+(pb_DmaChID9Inst<<4)+0x04,dma_limit);
+     p=pb_push1(p,NV20_TCL_PRIMITIVE_3D_FIRE_INTERRUPT,PB_SETOUTER);
+     p=pb_push1(p,NV20_TCL_PRIMITIVE_3D_SET_OBJECT3,9);
++    p=pb_push1(p,NV097_SET_SURFACE_COLOR_OFFSET,colorOff);
+     pb_end(p);
+ 
+     //DMA channel 11 is used by GPU in order to bitblt images
+@@ -1683,8 +1662,8 @@ static void set_draw_buffer(DWORD buffer_addr)
+         //DMA channel 10 is used by GPU in order to render depth stencil
+         if (depth_stencil)
+         {
+-            dma_addr=pb_DSAddr&0x03FFFFFF;
+-            dma_limit=height*pitch_depth_stencil-1; //(last byte)
++            dma_addr=realGpu ? (pb_DSAddr&0x03FFFFFF) : 0;
++            dma_limit=realGpu ? height*pitch_depth_stencil-1 : MAXRAM;
+             dma_flags=DMA_CLASS_3D|0x0000B000;
+             dma_addr|=3;
+             flag=1;
+@@ -1710,6 +1689,7 @@ static void set_draw_buffer(DWORD buffer_addr)
+         p=pb_push2(p,NV20_TCL_PRIMITIVE_3D_PARAMETER_A,NV_PRAMIN+(pb_DmaChID10Inst<<4)+0x04,dma_limit);
+         p=pb_push1(p,NV20_TCL_PRIMITIVE_3D_FIRE_INTERRUPT,PB_SETOUTER);
+         p=pb_push1(p,NV20_TCL_PRIMITIVE_3D_SET_OBJECT4,10);
++        p=pb_push1(p,NV097_SET_SURFACE_ZETA_OFFSET,zetaOff);
+         p=pb_push1(p,NV20_TCL_PRIMITIVE_3D_DEPTH_TEST_ENABLE,flag); //ZEnable=TRUE or FALSE (But don't use W, see below)
+         p=pb_push1(p,NV20_TCL_PRIMITIVE_3D_STENCIL_ENABLE,1);   //StencilEnable=TRUE
+         pb_end(p);
+@@ -1718,7 +1698,8 @@ static void set_draw_buffer(DWORD buffer_addr)
+     }
+ 
+     p=pb_begin();
+-    p=pb_push3(p,NV20_TCL_PRIMITIVE_3D_BUFFER_PITCH,(pitch_depth_stencil<<16)|(pitch&0xFFFF),0,0);
++    p=pb_push3(p,NV20_TCL_PRIMITIVE_3D_BUFFER_PITCH,(pitch_depth_stencil<<16)|(pitch&0xFFFF),colorOff,zetaOff);
++    p=pb_push2(p,0x00000200,width<<16,height<<16);   //NV097_SET_SURFACE_CLIP_HORIZONTAL/VERTICAL (x=0,y=0)
+     p=pb_push2(p,NV20_TCL_PRIMITIVE_3D_VIEWPORT_HORIZ,width<<16,height<<16);
+     //Default (0x00100001)
+     //We use W (0x00010000)
+@@ -1752,6 +1733,30 @@ DWORD pb_get_vbl_counter(void)
+ }
+ 
+ 
++// Thread context only. A pulse between the counter check and wait is harmless.
++void pb_vbl_slice(void)
++{
++    LARGE_INTEGER delay;
++    delay.QuadPart = -20000; // 2 ms relative
++    NtWaitForSingleObject(pb_VBlankEvent, FALSE, &delay);
++}
++unsigned pb_pfifo_dump(unsigned k){ switch(k){case 0:return VIDEOREG(NV_PFIFO_CACHE1_DMA_PUT);case 1:return VIDEOREG(NV_PFIFO_CACHE1_DMA_GET);case 2:return VIDEOREG(NV_PFIFO_CACHE1_STATUS);case 3:return VIDEOREG(NV_PFIFO_INTR_0);case 4:return VIDEOREG(NV_PGRAPH_INTR);case 5:return VIDEOREG(NV_PFIFO_CACHE1_DMA_PUSH);default:return VIDEOREG(NV_PGRAPH_STATUS);} }
++void pb_gpu_errors(unsigned *v)   // [0] graphics error count, [1..8] details, [9] push buffer errors, [10..12] details
++{
++    v[0]=gpuErrCount; for (int i=0;i<8;i++) v[1+i]=gpuErr[i];
++    v[9]=pushErrCount; for (int i=0;i<3;i++) v[10+i]=pushErr[i];
++    v[13]=stuckCount; v[14]=stuckWhere;
++}
++void pb_irq_snapshot(unsigned *v)
++{
++    v[0]=irqCount; v[1]=dpcIn; v[2]=dpcOut; v[3]=pb_vbl_counter;
++    v[4]=notified; v[5]=retired;
++    v[6]=VIDEOREG(NV_PMC_INTR_0); v[7]=VIDEOREG(NV_PMC_INTR_EN_0);
++    v[8]=VIDEOREG(PCRTC_INTR); v[9]=VIDEOREG(PCRTC_INTR_EN);
++    v[10]=VIDEOREG(NV_PGRAPH_INTR); v[11]=VIDEOREG(NV_PFIFO_INTR_0);
++    v[12]=VIDEOREG(NV_PGRAPH_NSOURCE); v[13]=VIDEOREG(NV_PGRAPH_TRAPPED_ADDR);
++    v[14]=VIDEOREG(NV_PGRAPH_TRAPPED_DATA_LOW); v[15]=VIDEOREG(PCRTC_START);
++}
+ DWORD pb_wait_for_vbl(void)
+ {
+     NtWaitForSingleObject(pb_VBlankEvent, FALSE, NULL);
+@@ -2034,7 +2039,7 @@ int pb_finished(void)
+ 
+     //insert in push buffer the commands to trigger selection of next back buffer
+     //(because previous ones may not have finished yet, so need to use 0x0100 call)
+-    pb_back_index=(pb_back_index+1)%3;
++    pb_back_index=(pb_back_index+1)%pb_FrameBuffersCount;
+     pb_target_back_buffer();
+ 
+     return 0;
+@@ -2322,7 +2327,7 @@ int pb_init(void)
+     pb_set_gamma_ramp(&gammaRamp);
+ 
+     pb_BackBufferNxt=0;
+-    for(i=0;i<5;i++) pb_BackBufferbReady[i]=0;
++    memset(pb_BackBufferbReady, 0, sizeof pb_BackBufferbReady);
+ 
+     pb_Put=NULL;
+ 
+@@ -2393,27 +2398,20 @@ int pb_init(void)
+         uint32_t ndiv = (VIDEOREG(NV_PRAMDAC_NVPLL_COEFF) & NV_PRAMDAC_NVPLL_COEFF_NDIV) >> 8;
+         uint32_t pdiv = (VIDEOREG(NV_PRAMDAC_NVPLL_COEFF) & NV_PRAMDAC_NVPLL_COEFF_PDIV) >> 16;
+ 
+-        if (!mdiv) {
+-            pb_kill();
+-            return -5; //invalid GPU internal PLL (Phase Locked Loop=GPU freq generator)
++        if (mdiv) {   // an emulator that does not model the PLL (xbased native) reads 0 here: keep going, the timer setup is moot
++            uint32_t num, den;
++            pb_calc_ptimer_param(((DW_XTAL_16MHZ * ndiv) / (1 << pdiv)) / mdiv, &den, &num);
++            VIDEOREG(NV_PTIMER_NUMERATOR) = num - 1;
++            VIDEOREG(NV_PTIMER_DENOMINATOR) = den - 1;
++            VIDEOREG(NV_PTIMER_ALARM_0) = 0xFFFFFFFF;
+         }
+-
+-        uint32_t num, den;
+-        pb_calc_ptimer_param(((DW_XTAL_16MHZ * ndiv) / (1 << pdiv)) / mdiv, &den, &num);
+-        VIDEOREG(NV_PTIMER_NUMERATOR) = num - 1;
+-        VIDEOREG(NV_PTIMER_DENOMINATOR) = den - 1;
+-        VIDEOREG(NV_PTIMER_ALARM_0) = 0xFFFFFFFF;
+     }
+ 
+ 
+     //The Gpu instance memory is a special place in PRAMIN area (VRAM attached to RAM?)
+     //Essential Gpu data will be stored there, for, I guess, top speed access.
+ 
+-    if ((VIDEOREG(NV_PFB_CFG0)&NV_PFB_CFG0_PART_3)!=3)
+-    {
+-        pb_kill();
+-        return -6;
+-    }
++    // (an emulator without the memory controller model reads 0 here; the partition check only guards odd hardware)
+ 
+     pb_GpuInstMem=(DWORD)MmClaimGpuInstanceMemory(0xFFFFFFFF,&baseaddr);
+         //returns 0x83FF0000            //0x10000
+@@ -2936,7 +2934,7 @@ int pb_init(void)
+     Width=vm.width;
+     Height=vm.height;
+ 
+-    BackBufferCount=2;          //triple buffering technic!
++    BackBufferCount=2;          //(was double buffering): the Racer loader needs the memory (64 MB)
+                         //allows dynamic details adjustment
+ 
+     pb_FrameBuffersCount=BackBufferCount+1; //front buffer + back buffers

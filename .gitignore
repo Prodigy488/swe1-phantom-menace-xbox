@@ -1,0 +1,17 @@
+# build output
+*.obj
+*.d
+*.exe
+*.xbe
+*.iso
+*.lib
+bin/
+# game files must never be committed
+GAMEDATA/
+Racer/
+disc/
+analysis/
+*.lab
+*.EXE
+*.DLL
+*.dll

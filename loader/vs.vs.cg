@@ -1,0 +1,19 @@
+// Racer submits screen-space vertices (already multiplied by w on the CPU): pass them through.
+struct vIn {
+	float4 pos : POSITION;
+	float4 col : COLOR0;
+	float4 tex : TEXCOORD0;
+};
+struct vOut {
+	float4 pos  : POSITION;
+	float4 col  : COLOR;
+	float4 tex0 : TEXCOORD0;
+};
+vOut main(vIn I)
+{
+	vOut o;
+	o.pos = I.pos;
+	o.col = I.col;
+	o.tex0 = I.tex;
+	return o;
+}
